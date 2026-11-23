@@ -132,22 +132,21 @@ module RefreshLoop
       # for a receiver that already returned.
       result_channel = Channel(FeedData?).new(1)
 
-      # The permit is held by the fiber doing the actual HTTP work and released
-      # only when that work finishes. If the per-feed timeout fires first, the
-      # outer fiber returns a fallback but the slot stays occupied until the
-      # fetch really ends, so real concurrency never exceeds the pool limit.
-      semaphore.acquire
+      # The whole per-feed budget covers waiting for a fetch slot too, so a
+      # saturated pool can never block a feed (and the refresh) indefinitely.
+      deadline = Time.instant + timeout_seconds.seconds
+      permit = semaphore.acquire?(timeout_seconds.seconds)
+      unless permit
+        Log.for("quickheadlines.feed").warn { "fetch_one_with_timeout: no fetch slot free for #{feed.url} within #{timeout_seconds}s" }
+        return fallback_feed(feed, previous_feed_data, "Error: No fetch slot within #{timeout_seconds}s", "fetch_one_with_timeout")
+      end
+
       RefreshLoop::FiberTracker.tracked_spawn("feed_fetch_inner_#{index}") do
         fetch_result = FeedFetcher.fetch(feed, config.item_limit, config.db_fetch_limit, previous_feed_data)
         result_channel.send(fetch_result)
       rescue Channel::ClosedError
-        # The outer fiber already closed the channel — either
-        # because the per-feed timeout fired, or because
-        # `fetch_all` closed the fan-in channel after collecting
-        # all results. The fetch itself may have completed or
-        # failed; either way the result is no longer wanted.
-        # This is not a fetch failure, so it must NOT be logged
-        # as one.
+        # The outer fiber already closed the channel (per-feed timeout, or
+        # fetch_all finished); the result is no longer wanted. Not a failure.
       rescue ex : Exception
         Log.for("quickheadlines.feed").error(exception: ex) { "Fetch failed for #{feed.url}" }
         begin
@@ -155,18 +154,22 @@ module RefreshLoop
         rescue Channel::ClosedError
         end
       ensure
-        semaphore.release
+        permit.release
       end
 
       timed_out = false
       channel_result = nil
+      remaining = {deadline - Time.instant, 0.seconds}.max
 
       select
       when value = result_channel.receive?
         channel_result = value
-      when timeout(timeout_seconds.seconds)
+      when timeout(remaining)
         timed_out = true
         result_channel.close
+        # The hung fetch keeps running, but its slot goes back to the pool
+        # (Permit#release is idempotent, so its own release later is a no-op).
+        permit.release
       end
 
       if timed_out

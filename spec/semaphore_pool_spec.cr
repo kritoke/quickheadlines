@@ -38,4 +38,19 @@ describe RefreshLoop::SemaphorePool do
     pool.acquire
     pool.release
   end
+
+  it "acquire? returns nil when no permit frees up in time" do
+    pool = RefreshLoop::SemaphorePool.new(1)
+    pool.acquire
+    pool.acquire?(20.milliseconds).should be_nil
+  end
+
+  it "Permit#release is idempotent, returning exactly one permit" do
+    pool = RefreshLoop::SemaphorePool.new(1)
+    permit = pool.acquire?(1.second) || fail "expected a permit"
+    permit.release
+    permit.release
+    pool.acquire?(20.milliseconds).should_not be_nil
+    pool.acquire?(20.milliseconds).should be_nil
+  end
 end
