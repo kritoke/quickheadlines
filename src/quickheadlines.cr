@@ -167,6 +167,7 @@ begin
     end
 
     ip = ::Utils.extract_client_ip(ctx.request)
+    SocketManager.apply_write_timeout(ws)
 
     unless SocketManager.instance.register(ws, ip)
       ws.close

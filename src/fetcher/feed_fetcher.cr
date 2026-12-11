@@ -147,7 +147,8 @@ class FeedFetcher
     Fetcher::RequestConfig.new(
       timeout: Fetcher::TimeoutConfig.new(
         connect: QuickHeadlines::Constants::HTTP_CONNECT_TIMEOUT.seconds,
-        read: QuickHeadlines::Constants::HTTP_READ_TIMEOUT.seconds
+        read: QuickHeadlines::Constants::HTTP_READ_TIMEOUT.seconds,
+        total: QuickHeadlines::Constants::HTTP_TOTAL_TIMEOUT.seconds
       ),
       retry: Fetcher::RetryConfig.new(
         max_retries: QuickHeadlines::Constants::MAX_RETRIES

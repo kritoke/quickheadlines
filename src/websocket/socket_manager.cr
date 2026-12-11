@@ -64,6 +64,15 @@ class SocketManager < Actor
   # Class-level accessor — instance must be created and wired by AppBootstrap.
   @@instance : SocketManager?
 
+  # Bounds how long a send may block on a client that stopped reading.
+  # The writer fiber turns the resulting IO::TimeoutError into a close.
+  # HTTP::WebSocket does not expose its socket, so we reach through to the
+  # protocol's IO (the upgraded connection) — the only stdlib-coupled line.
+  def self.apply_write_timeout(ws : HTTP::WebSocket, timeout : Time::Span = QuickHeadlines::Constants::WS_WRITE_TIMEOUT_SECONDS.seconds) : Nil
+    io = ws.@ws.@io
+    io.write_timeout = timeout if io.responds_to?(:write_timeout=)
+  end
+
   def self.instance : SocketManager
     @@instance || raise "SocketManager not initialized. AppBootstrap must create and set SocketManager.instance=."
   end

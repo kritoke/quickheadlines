@@ -7,10 +7,15 @@ module QuickHeadlines::Constants
   DB_VACUUM_THRESHOLD       = 10 * 1024 * 1024
   DB_TIME_FORMAT            = "%Y-%m-%d %H:%M:%S"
 
-  HTTP_CONNECT_TIMEOUT   =  10
-  HTTP_READ_TIMEOUT      =  30
-  HTTP_WRITE_TIMEOUT     =  10
-  FETCH_TIMEOUT_SECONDS  =  45
+  HTTP_CONNECT_TIMEOUT     = 10
+  HTTP_READ_TIMEOUT        = 30
+  HTTP_WRITE_TIMEOUT       = 10
+  WS_WRITE_TIMEOUT_SECONDS = 10
+  FETCH_TIMEOUT_SECONDS    = 45
+  # Whole-request ceiling per HTTP attempt (redirects + body), enforced by
+  # the fetcher shard. Kept below FETCH_TIMEOUT_SECONDS so one attempt
+  # finishes before the per-feed waiter gives up.
+  HTTP_TOTAL_TIMEOUT     =  40
   MAX_REDIRECTS          =  10
   MAX_RETRIES            =   2
   MAX_BACKOFF_SECONDS    =  10
@@ -99,6 +104,9 @@ module QuickHeadlines::Constants
   # Consecutive cycles skipped because a cancelled worker has not exited
   # before the process exits (only when WATCHDOG_ESCALATE_EXIT is set).
   STUCK_WORKER_EXIT_AFTER_SKIPS = 3
+  # Abandoned-but-still-running refresh workers tolerated before the
+  # supervisor stops starting new ones.
+  MAX_ABANDONED_WORKERS = 2
 
   # Color cache
   COLOR_CACHE_MAX_ENTRIES = 24

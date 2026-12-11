@@ -74,7 +74,7 @@ module RefreshLoop
       end
     end
 
-    fetched_map = FeedFetcherConcurrent.fetch_all(all_configs, existing_data, config, RefreshLoop.pool)
+    fetched_map = FeedFetcherConcurrent.fetch_all(all_configs, existing_data, config, RefreshLoop.pool, cancel_ch, fetch_budget(config))
     fetched_count = fetched_map.size
     missing_count = all_configs.size - fetched_count
 
@@ -131,6 +131,14 @@ module RefreshLoop
     RefreshLoop::Monitoring.record_failure
     RefreshLoop::Monitoring.record_cycle_complete
     raise ex
+  end
+
+  # Time `fetch_all` may spend: the default ceiling, or 80% of the
+  # supervisor's outer timeout when that is shorter, so the fan-in always
+  # finishes (and the worker exits) before the supervisor gives up on it.
+  def self.fetch_budget(config : Config) : Time::Span
+    outer = config.refresh_minutes * QuickHeadlines::Constants::SECONDS_PER_MINUTE * QuickHeadlines::Constants::OUTER_TIMEOUT_MULTIPLIER
+    {FeedFetcherConcurrent::OVERALL_FETCH_TIMEOUT, (outer * 0.8).seconds}.min
   end
 
   # Start the refresh loop supervisor and the periodic health/memory

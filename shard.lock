@@ -90,7 +90,7 @@ shards:
 
   fetcher:
     git: https://github.com/kritoke/fetcher.cr.git
-    version: 0.9.24
+    version: 0.9.25
 
   html5:
     git: https://github.com/naqvis/crystal-html5.git
@@ -102,7 +102,7 @@ shards:
 
   http_proxy:
     git: https://github.com/mamantoha/http_proxy.git
-    version: 0.17.0
+    version: 0.17.1
 
   lexis-minhash:
     git: https://github.com/kritoke/lexis-minhash.git

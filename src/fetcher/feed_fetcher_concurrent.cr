@@ -22,25 +22,44 @@ require "../services/fiber_tracker"
 # module owns no global state.
 module RefreshLoop
   module FeedFetcherConcurrent
-    # Hard ceiling on the wall-clock time spent in `fetch_all`. If the
-    # fan-in channel does not produce a result for every feed inside
-    # this window, `fetch_all` returns what it has and logs a warning.
+    # Default ceiling on the wall-clock time spent in `fetch_all`. Callers
+    # pass a smaller budget when the supervisor's own timeout is shorter.
     OVERALL_FETCH_TIMEOUT = 10.minutes
 
+    # Fetches that timed out from the caller's view but whose fiber is still
+    # running (holding its pool permit). The fetcher's total request timeout
+    # bounds how long each one can live; a growing count means something
+    # other than HTTP (e.g. parsing) is hanging.
+    @@abandoned = Atomic(Int32).new(0)
+
+    def self.abandoned_count : Int32
+      @@abandoned.get
+    end
+
+    # Fans out one fiber per feed and collects results until every feed has
+    # reported, `overall_timeout` elapses, or `cancel_ch` fires (which raises
+    # `RefreshLoop::CancelError`). Feeds that never get a pool slot before
+    # the overall deadline fall back to cached data.
     def self.fetch_all(
       all_configs : Hash(String, Feed),
       existing_data : Hash(String, FeedData),
       config : Config,
       semaphore : SemaphorePool,
+      cancel_ch : Channel(Nil)? = nil,
+      overall_timeout : Time::Span = OVERALL_FETCH_TIMEOUT,
     ) : Hash(String, FeedData)
       channel = Channel(FeedData?).new(all_configs.size)
+      # Closed when fetch_all returns, so fibers still queued for a slot stop
+      # waiting instead of starting fetches nobody will read.
+      done = Channel(Nil).new
+      deadline = Time.instant + overall_timeout
       feed_index = 0
       all_configs.each_value do |feed|
         current_index = feed_index
         feed_index += 1
         previous_feed_data = existing_data[feed.url]?
         RefreshLoop::FiberTracker.tracked_spawn("feed_fetch_outer_#{current_index}") do
-          fetch_one(feed, config, previous_feed_data, channel, current_index, semaphore)
+          fetch_one(feed, config, previous_feed_data, channel, current_index, semaphore, deadline, done)
         end
         Fiber.yield
       end
@@ -48,32 +67,41 @@ module RefreshLoop
       fetched_map = {} of String => FeedData
       completed = 0
       total_feeds = all_configs.size
+      never_cancel = Channel(Nil).new
 
-      end_time = Time.utc + OVERALL_FETCH_TIMEOUT
-      # Loop on real completions, bounded only by the overall deadline. A
-      # `select` timeout is just a wake-up to re-check the deadline; it must
-      # not count as a completed feed.
-      while completed < total_feeds
-        remaining = (end_time - Time.utc).total_seconds
-        break if remaining <= 0
+      begin
+        # Loop on real completions, bounded only by the overall deadline. A
+        # `select` timeout is just a wake-up to re-check the deadline; it
+        # must not count as a completed feed.
+        while completed < total_feeds
+          remaining = deadline - Time.instant
+          break if remaining <= Time::Span.zero
 
-        select
-        when feed_data = channel.receive?
-          if feed_data
-            fetched_map[feed_data.url] = feed_data
-          elsif config.debug?
-            Log.for("quickheadlines.feed").warn { "fetch_all: failed to fetch feed" }
+          select
+          when feed_data = channel.receive?
+            if feed_data
+              fetched_map[feed_data.url] = feed_data
+            elsif config.debug?
+              Log.for("quickheadlines.feed").warn { "fetch_all: failed to fetch feed" }
+            end
+            completed += 1
+          when (cancel_ch || never_cancel).receive?
+            raise CancelError.new
+          when timeout(remaining.clamp(100.milliseconds, 10.seconds))
+            # wake up and re-check the overall deadline
           end
-          completed += 1
-        when timeout(remaining.clamp(0.1, 10.0).seconds)
-          # wake up and re-check the overall deadline
         end
+      ensure
+        done.close
+        channel.close
       end
 
       if completed < total_feeds
         Log.for("quickheadlines.feed").warn { "fetch_all: fetched #{completed}/#{total_feeds} feeds" }
       end
-      channel.close
+      if (abandoned = abandoned_count) > 0
+        Log.for("quickheadlines.feed").warn { "fetch_all: #{abandoned} timed-out fetches still running" }
+      end
       fetched_map
     end
 
@@ -98,10 +126,12 @@ module RefreshLoop
       channel : Channel(FeedData?),
       index : Int32,
       semaphore : SemaphorePool,
+      deadline : Time::Instant,
+      done : Channel(Nil),
     ) : Nil
       begin
         RefreshLoop::Monitoring.feed_fetch_started
-        result = fetch_one_with_timeout(feed, config, previous_feed_data, index, semaphore)
+        result = fetch_one_with_timeout(feed, config, previous_feed_data, index, semaphore, deadline, done)
         begin
           channel.send(result)
         rescue Channel::ClosedError
@@ -124,29 +154,35 @@ module RefreshLoop
       previous_feed_data : FeedData?,
       index : Int32,
       semaphore : SemaphorePool,
+      overall_deadline : Time::Instant,
+      done : Channel(Nil),
     ) : FeedData
       timeout_seconds = QuickHeadlines::Constants::FETCH_TIMEOUT_SECONDS
 
-      # Buffered channel (size 1) prevents inner fiber from blocking on send()
-      # after timeout. Without buffering, the fiber would block forever waiting
-      # for a receiver that already returned.
-      result_channel = Channel(FeedData?).new(1)
-
-      # The whole per-feed budget covers waiting for a fetch slot too, so a
-      # saturated pool can never block a feed (and the refresh) indefinitely.
-      deadline = Time.instant + timeout_seconds.seconds
-      permit = semaphore.acquire?(timeout_seconds.seconds)
+      # Waiting for a slot is bounded by the refresh's overall deadline, not
+      # the per-feed timeout: with N feeds and CONCURRENCY slots, late feeds
+      # legitimately queue for a while and must not be starved every cycle.
+      slot_wait = {overall_deadline - Time.instant, Time::Span.zero}.max
+      permit = semaphore.acquire?(slot_wait, done)
       unless permit
-        Log.for("quickheadlines.feed").warn { "fetch_one_with_timeout: no fetch slot free for #{feed.url} within #{timeout_seconds}s" }
-        return fallback_feed(feed, previous_feed_data, "Error: No fetch slot within #{timeout_seconds}s", "fetch_one_with_timeout")
+        Log.for("quickheadlines.feed").warn { "fetch_one_with_timeout: no fetch slot for #{feed.url} before the refresh deadline" }
+        return fallback_feed(feed, previous_feed_data, "Error: No fetch slot before refresh deadline", "fetch_one_with_timeout")
       end
 
+      # Buffered channel (size 1) so the inner fiber never blocks on send()
+      # after the waiter gave up.
+      result_channel = Channel(FeedData?).new(1)
+      # 0 = running, 1 = finished, 2 = abandoned by the waiter.
+      state = Atomic(Int32).new(0)
+
+      # The inner fiber owns the permit and releases it only when the fetch
+      # really ends, so in-flight requests never exceed the pool size. The
+      # fetcher's total request timeout bounds how long that can take.
       RefreshLoop::FiberTracker.tracked_spawn("feed_fetch_inner_#{index}") do
         fetch_result = FeedFetcher.fetch(feed, config.item_limit, config.db_fetch_limit, previous_feed_data)
         result_channel.send(fetch_result)
       rescue Channel::ClosedError
-        # The outer fiber already closed the channel (per-feed timeout, or
-        # fetch_all finished); the result is no longer wanted. Not a failure.
+        # The waiter timed out and closed the channel; result unwanted.
       rescue ex : Exception
         Log.for("quickheadlines.feed").error(exception: ex) { "Fetch failed for #{feed.url}" }
         begin
@@ -155,31 +191,23 @@ module RefreshLoop
         end
       ensure
         permit.release
+        @@abandoned.sub(1) if state.swap(1) == 2
       end
 
-      timed_out = false
-      channel_result = nil
-      remaining = {deadline - Time.instant, 0.seconds}.max
-
+      # The per-feed timer starts only once the fetch actually has a slot.
       select
       when value = result_channel.receive?
-        channel_result = value
-      when timeout(remaining)
-        timed_out = true
+        return value || fallback_feed(feed, previous_feed_data, "Error: Fetch failed or nil", "fetch_one_with_timeout")
+      when timeout(timeout_seconds.seconds)
+        # Count first so the fiber's ensure can never decrement before us;
+        # undo if the fetch finished in the gap.
+        @@abandoned.add(1)
+        @@abandoned.sub(1) unless state.compare_and_set(0, 2)[1]
         result_channel.close
-        # The hung fetch keeps running, but its slot goes back to the pool
-        # (Permit#release is idempotent, so its own release later is a no-op).
-        permit.release
       end
 
-      if timed_out
-        Log.for("quickheadlines.feed").warn { "fetch_one_with_timeout: feed #{feed.url} timed out after #{timeout_seconds}s" }
-        fallback_feed(feed, previous_feed_data, "Error: Fetch timeout after #{timeout_seconds}s", "fetch_one_with_timeout")
-      elsif channel_result
-        channel_result
-      else
-        fallback_feed(feed, previous_feed_data, "Error: Fetch failed or nil", "fetch_one_with_timeout")
-      end
+      Log.for("quickheadlines.feed").warn { "fetch_one_with_timeout: feed #{feed.url} timed out after #{timeout_seconds}s" }
+      fallback_feed(feed, previous_feed_data, "Error: Fetch timeout after #{timeout_seconds}s", "fetch_one_with_timeout")
     end
 
     # Returns previous FeedData if it exists and is not a failed feed,

@@ -45,6 +45,7 @@ describe "RefreshLoop::Supervisor worker_alive guard" do
     supervisor = RefreshLoop::Supervisor.new(config, config_path, cache, DatabaseService.instance)
 
     StateStore.service = QuickHeadlines::Services::AppStateService.new
+    supervisor.escalate_exit = false
     supervisor.mark_worker_alive_for_test
 
     (QuickHeadlines::Constants::STUCK_WORKER_EXIT_AFTER_SKIPS - 1).times do
@@ -54,6 +55,32 @@ describe "RefreshLoop::Supervisor worker_alive guard" do
     supervisor.run_timed_refresh_for_test
     supervisor.stuck_skips.should eq(0)
     supervisor.worker_alive?.should be_false
+  ensure
+    File.delete(config_path) if config_path && File.exists?(config_path)
+  end
+end
+
+class RefreshLoop::Supervisor
+  def abandoned_workers_for_test=(n : Int32) : Nil
+    @abandoned_workers.set(n)
+  end
+end
+
+describe "RefreshLoop::Supervisor abandoned-worker cap" do
+  it "stops starting workers once MAX_ABANDONED_WORKERS are still running" do
+    config_path = File.join(Dir.tempdir, "qh_skip_#{Process.pid}_#{rand(100000)}.yml")
+    File.write(config_path, "cache_dir: #{Dir.tempdir}\nfeeds: []\nrefresh_minutes: 10\n")
+    config = Config.from_yaml(File.read(config_path))
+    supervisor = RefreshLoop::Supervisor.new(config, config_path, create_test_feed_cache, DatabaseService.instance)
+    StateStore.service = QuickHeadlines::Services::AppStateService.new
+    supervisor.escalate_exit = false
+    supervisor.abandoned_workers_for_test = QuickHeadlines::Constants::MAX_ABANDONED_WORKERS
+    supervisor.mark_worker_alive_for_test
+
+    (QuickHeadlines::Constants::STUCK_WORKER_EXIT_AFTER_SKIPS + 2).times do
+      supervisor.run_timed_refresh_for_test.should eq(0.0)
+    end
+    supervisor.worker_alive?.should be_true
   ensure
     File.delete(config_path) if config_path && File.exists?(config_path)
   end

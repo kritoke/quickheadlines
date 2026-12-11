@@ -51,6 +51,12 @@ module RefreshLoop
     # Generation of the current worker. An abandoned worker that finally
     # exits must not clear @worker_alive for its replacement.
     @worker_gen = Atomic(Int32).new(0)
+    # Abandoned workers whose fibers have not exited yet. Bounded by
+    # MAX_ABANDONED_WORKERS so a permanent wedge cannot pile up workers.
+    @abandoned_workers = Atomic(Int32).new(0)
+    # Whether a wedged worker makes the process exit (for an external
+    # supervisor to restart it). Instance-level so specs can turn it off.
+    property? escalate_exit : Bool = QuickHeadlines::Constants::WATCHDOG_ESCALATE_EXIT
 
     def initialize(initial_config : Config, @config_path : String, @cache : FeedCache, @db_service : DatabaseService)
       @state = State.new(initial_config, File.info(@config_path).modification_time)
@@ -117,11 +123,16 @@ module RefreshLoop
           Log.for("quickheadlines.feed").warn { "Previous refresh worker still running (cancelled, not yet exited) - skipping this cycle (#{@stuck_skips})" }
           return 0.0
         end
-        if QuickHeadlines::Constants::WATCHDOG_ESCALATE_EXIT
+        if escalate_exit?
           Log.for("quickheadlines.feed").fatal { "Refresh worker wedged for #{@stuck_skips} cycles - exiting for external supervisor restart" }
           exit 1
         end
-        Log.for("quickheadlines.feed").error { "Refresh worker wedged for #{@stuck_skips} cycles - abandoning it and starting a fresh refresh" }
+        if @abandoned_workers.get >= QuickHeadlines::Constants::MAX_ABANDONED_WORKERS
+          Log.for("quickheadlines.feed").error { "Refresh worker wedged for #{@stuck_skips} cycles and #{@abandoned_workers.get} abandoned workers are still running - not starting another; restart the process (or set QUICKHEADLINES_WATCHDOG_EXIT_ON_FAIL=true)" }
+          return 0.0
+        end
+        @abandoned_workers.add(1)
+        Log.for("quickheadlines.feed").error { "Refresh worker wedged for #{@stuck_skips} cycles - abandoning it (still running, #{@abandoned_workers.get} abandoned) and starting a fresh refresh" }
       end
       @stuck_skips = 0
 
@@ -133,8 +144,11 @@ module RefreshLoop
 
       cancel_ch = Channel(Nil).new(1)
       completion_channel = Channel(Nil).new(1)
-      @worker_alive.set(true)
+      # Bump the generation before marking alive: an abandoned worker's
+      # ensure compares against the generation, so it can never clear the
+      # flag for this new worker.
       gen = @worker_gen.add(1) + 1
+      @worker_alive.set(true)
       RefreshLoop::FiberTracker.tracked_spawn("refresh_worker") do
         begin
           # Use local variable to avoid holding config reference after refresh
@@ -153,7 +167,12 @@ module RefreshLoop
           Log.for("quickheadlines.feed").error(exception: ex) { "refresh_loop refresh_all failed" }
           RefreshLoop::Monitoring.record_failure
         ensure
-          @worker_alive.set(false) if @worker_gen.get == gen
+          if @worker_gen.get == gen
+            @worker_alive.set(false)
+          else
+            @abandoned_workers.sub(1)
+            Log.for("quickheadlines.feed").warn { "Abandoned refresh worker (generation #{gen}) finally exited" }
+          end
         end
         completion_channel.send(nil)
       end

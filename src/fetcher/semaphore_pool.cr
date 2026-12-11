@@ -2,9 +2,10 @@ require "../constants"
 
 # Concurrency limit for per-feed fetcher fibers: a buffered channel
 # pre-filled with `limit` permits. `release` runs in an `ensure`, so
-# permits cannot leak. A fetch that hangs past its timeout has its permit
-# reclaimed by the waiter (see Permit), so hung requests can never starve
-# all later fetches.
+# permits cannot leak. A permit is held until its fetch really finishes,
+# so the number of in-flight HTTP requests never exceeds `limit`; fetches
+# themselves are bounded by the fetcher's total request timeout, so a
+# hung host cannot hold a permit forever.
 module RefreshLoop
   class SemaphorePool
     DEFAULT_LIMIT = QuickHeadlines::Constants::CONCURRENCY
@@ -40,13 +41,25 @@ module RefreshLoop
       end
     end
 
-    # Waits at most `wait` for a permit; nil if none became free.
-    def acquire?(wait : Time::Span) : Permit?
-      select
-      when @channel.receive
-        Permit.new(self)
-      when timeout(wait)
-        nil
+    # Waits at most `wait` for a permit; nil if none became free, or if
+    # `abort` is closed (or receives) first.
+    def acquire?(wait : Time::Span, abort : Channel(Nil)? = nil) : Permit?
+      if abort
+        select
+        when @channel.receive
+          Permit.new(self)
+        when abort.receive?
+          nil
+        when timeout(wait)
+          nil
+        end
+      else
+        select
+        when @channel.receive
+          Permit.new(self)
+        when timeout(wait)
+          nil
+        end
       end
     end
   end
