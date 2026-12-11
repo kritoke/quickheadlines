@@ -15,7 +15,17 @@ class QuickHeadlines::Controllers::TimelineController < QuickHeadlines::Controll
     days = validate_days(request.query_params["days"]?, default_days.to_i32)
     tab = request.query_params["tab"]?
 
-    allowed_feed_urls = resolve_feed_urls(tab)
+    allowed_feed_urls = self.class.resolve_feed_urls(config, tab)
+    if allowed_feed_urls && allowed_feed_urls.empty?
+      # A tab that resolves to no feeds has an empty timeline; an empty
+      # filter would otherwise mean "all feeds".
+      return QuickHeadlines::DTOs::TimelinePageResponse.new(
+        items: [] of QuickHeadlines::DTOs::TimelineItemResponse,
+        has_more: false,
+        total_count: 0,
+        clustering: StateStore.clustering?
+      )
+    end
 
     story_repo = QuickHeadlines::Repositories::StoryRepository.new(@db_service)
     result = QuickHeadlines::Services::StoryService.get_timeline(
@@ -23,7 +33,7 @@ class QuickHeadlines::Controllers::TimelineController < QuickHeadlines::Controll
       limit,
       offset,
       days,
-      allowed_feed_urls.empty? ? [] of String : allowed_feed_urls
+      allowed_feed_urls || [] of String
     )
 
     QuickHeadlines::DTOs::TimelinePageResponse.new(
@@ -34,23 +44,17 @@ class QuickHeadlines::Controllers::TimelineController < QuickHeadlines::Controll
     )
   end
 
-  private def resolve_feed_urls(tab : String?) : Array(String)
-    return [] of String unless tab && tab.downcase != "all"
+  # nil = no filter (all feeds); otherwise the feed URLs of the tab, which
+  # may be empty. Tab membership comes from the config, the source of
+  # truth, so it does not depend on what the refresh or cache has loaded.
+  # A feed URL is also accepted as a single-feed "tab".
+  def self.resolve_feed_urls(config : Config?, tab : String?) : Array(String)?
+    return unless tab && tab.downcase != "all"
+    return [] of String unless config
 
-    state = StateStore.get
-    found_tab = state.tabs.find { |_t| _t.name.downcase == tab.downcase }
-
-    if found_tab.nil? || found_tab.feeds.empty?
-      feeds_snapshot, cached_tabs = load_feeds_from_cache_fallback(@feed_cache)
-      found_tab = cached_tabs.find { |cached_tab| cached_tab.name.downcase == tab.downcase }
-      if found_tab
-        return found_tab.feeds.map(&.url)
-      elsif feeds_snapshot.any? { |feed| feed.url == tab }
-        return [tab]
-      end
-      return [] of String
+    if tab_config = config.tabs.find { |cfg_tab| cfg_tab.name.downcase == tab.downcase }
+      return tab_config.feeds.map(&.url)
     end
-
-    found_tab.feeds.map(&.url)
+    config.all_feed_urls.includes?(tab) ? [tab] : [] of String
   end
 end

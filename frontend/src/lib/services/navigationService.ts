@@ -43,16 +43,18 @@ export class NavigationService {
 
   /**
    * Navigate to the global timeline (all tabs).
+   * `?tab=all` is explicit: a bare URL falls back to the stored tab.
    */
   static async navigateToGlobalTimeline(): Promise<void> {
-    await goto('/timeline', { replaceState: true });
+    await goto('/timeline?tab=all', { replaceState: true });
   }
 
   /**
    * Navigate to the global feed view (all tabs).
+   * `?tab=all` is explicit: a bare `/` falls back to the stored tab.
    */
   static async navigateToGlobalFeeds(): Promise<void> {
-    await goto('/', { replaceState: true });
+    await goto('/?tab=all', { replaceState: true });
   }
 
   /**
