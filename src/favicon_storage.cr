@@ -5,12 +5,18 @@ require "http/client"
 require "./utils"
 require "./storage/cache_utils"
 require "./infrastructure/actor"
+require "./net/safe_http"
 
 # FaviconActor — manages saving and serving favicons as static files.
 #
 # All file I/O is serialized through the actor mailbox. This eliminates
 # race conditions where concurrent save_favicon calls could write to
 # the same file simultaneously (e.g., Google fallback for tiny favicons).
+#
+# Network I/O never runs inside the actor: downloads happen in the
+# caller's fiber via SafeHttp (bounded by DOWNLOAD_SLOTS), and only the
+# resulting bytes are sent to the actor. A slow favicon host therefore
+# cannot stall lookups for every other favicon.
 #
 class FaviconActor < Actor
   POSSIBLE_EXTENSIONS = {"png", "jpg", "jpeg", "ico", "svg", "webp"}
@@ -25,9 +31,9 @@ class FaviconActor < Actor
   # Messages
   # =========================================================================
 
-  # Call messages (request-reply)
-  def_call save_favicon(url : String, image_data : Bytes, content_type : String), String?
-  def_call fetch_and_save(url : String), String?
+  # Call messages (request-reply) — file I/O only
+  def_call store_favicon(url : String, image_data : Bytes, content_type : String), String?
+  def_call replace_favicon(url : String, original_path : String, image_data : Bytes, content_type : String), String?
 
   def_call get_or_fetch(url : String), String?
 
@@ -38,12 +44,19 @@ class FaviconActor < Actor
   # Actor state
   # =========================================================================
 
-  MAX_CLIENT_POOL_SIZE = 32
+  # Concurrent favicon downloads across all callers.
+  DOWNLOAD_SLOTS   = 4
+  DOWNLOAD_TIMEOUT = 15.seconds
+  MAX_REDIRECTS    = 3
+  FETCH_HEADERS    = HTTP::Headers{"User-Agent" => "Mozilla/5.0 (compatible; QuickHeadlines/1.0)"}
+  @@download_slots : Channel(Nil) = begin
+    slots = Channel(Nil).new(DOWNLOAD_SLOTS)
+    DOWNLOAD_SLOTS.times { slots.send(nil) }
+    slots
+  end
 
   @favicon_dir : String
   @initialized : Bool = false
-  @client_pool : Hash(String, HTTP::Client) = {} of String => HTTP::Client
-  @client_pool_order : Array(String) = [] of String
 
   def initialize(@name : String = "FaviconActor")
     super(@name, mailbox_size: 100)
@@ -76,9 +89,53 @@ class FaviconActor < Actor
     @@instance = nil
   end
 
-  # HTTP client pool size for diagnostics
-  def client_pool_size : Int32
-    @client_pool.size
+  # =========================================================================
+  # Public API — runs in the caller's fiber
+  # =========================================================================
+
+  # Download a favicon and save it. Returns the local "/favicons/..." path.
+  def fetch_and_save(url : String) : String?
+    return unless url.starts_with?("http")
+    response = FaviconActor.download(url)
+    return unless response
+    save_favicon(url, response.body, response.content_type || "image/png")
+  end
+
+  # Save favicon bytes; if they look broken, try Google's favicon service
+  # and keep that instead only when it is strictly larger.
+  def save_favicon(url : String, image_data : Bytes, content_type : String) : String?
+    saved = store_favicon(url, image_data, content_type)
+    return saved unless saved
+    ext = FaviconActor.extension_from_content_type(content_type)
+    return saved unless FaviconActor.needs_fallback?(image_data, ext)
+
+    Log.for("quickheadlines.storage").debug { "Tiny favicon (#{image_data.size} bytes) for #{url}, trying Google fallback" }
+    domain = FaviconActor.extract_domain_from_url(url)
+    return saved unless domain
+    google = FaviconActor.download("https://www.google.com/s2/favicons?domain=#{URI.encode_www_form(domain)}&sz=128")
+    return saved unless google
+    # Don't replace a real favicon with a smaller or equal-sized response:
+    # Google often returns a ~100-300 byte stub PNG when it has no icon.
+    if google.body.size <= image_data.size
+      Log.for("quickheadlines.storage").debug { "Google fallback (#{google.body.size}B) not better than original (#{image_data.size}B), keeping original" }
+      return saved
+    end
+    replace_favicon(url, saved, google.body, google.content_type || "image/png") || saved
+  end
+
+  # Bounded, SSRF-safe GET for favicon bytes. nil on any failure.
+  def self.download(url : String) : SafeHttp::Response?
+    @@download_slots.receive
+    begin
+      response = SafeHttp.get(url, QuickHeadlines::Constants::FAVICON_MAX_SIZE.to_i64,
+        headers: FETCH_HEADERS, max_redirects: MAX_REDIRECTS, total: DOWNLOAD_TIMEOUT)
+      response.success? ? response : nil
+    ensure
+      @@download_slots.send(nil)
+    end
+  rescue ex : SafeHttp::Error | URI::Error | Socket::Error | IO::Error | OpenSSL::Error
+    Log.for("quickheadlines.storage").debug { "Favicon download failed for #{url}: #{ex.class}: #{ex.message}" }
+    nil
   end
 
   # =========================================================================
@@ -90,9 +147,14 @@ class FaviconActor < Actor
   end
 
   def self.disk_path(db_path : String) : String?
+    disk_path_in(favicon_dir, db_path)
+  end
+
+  def self.disk_path_in(dir : String, db_path : String) : String?
     return unless db_path.starts_with?("/favicons/")
-    filename = db_path.lchop("/favicons")
-    File.join(favicon_dir, filename)
+    filename = db_path.lchop("/favicons/")
+    return if filename.includes?('/') || filename.includes?("..")
+    File.join(dir, filename)
   end
 
   def self.favicon_hash_for_url(url : String) : String
@@ -191,11 +253,11 @@ class FaviconActor < Actor
 
   def dispatch(message : Message) : Nil
     case message
-    when CallSaveFavicon  then message.deliver_reply_json(handle_save_favicon(message.url, message.image_data, message.content_type).to_json)
-    when CallFetchAndSave then message.deliver_reply_json(handle_fetch_and_save(message.url).to_json)
-    when CallGetOrFetch   then message.deliver_reply_json(handle_get_or_fetch(message.url).to_json)
-    when CastInitStorage  then handle_init_storage
-    else                       raise "Unknown message: #{message.class.name}"
+    when CallStoreFavicon   then message.deliver_reply_json(handle_store_favicon(message.url, message.image_data, message.content_type).to_json)
+    when CallReplaceFavicon then message.deliver_reply_json(handle_replace_favicon(message.url, message.original_path, message.image_data, message.content_type).to_json)
+    when CallGetOrFetch     then message.deliver_reply_json(handle_get_or_fetch(message.url).to_json)
+    when CastInitStorage    then handle_init_storage
+    else                         raise "Unknown message: #{message.class.name}"
     end
   end
 
@@ -226,49 +288,25 @@ class FaviconActor < Actor
     end
   end
 
-  private def handle_save_favicon(url : String, image_data : Bytes, content_type : String) : String?
+  private def handle_store_favicon(url : String, image_data : Bytes, content_type : String) : String?
     return if image_data.size > QuickHeadlines::Constants::FAVICON_MAX_SIZE
     return unless FaviconActor.valid_image_data?(image_data)
 
-    hash = FaviconActor.favicon_hash_for_url(url)
-    ext = extension_from_content_type(content_type)
-    filename = FaviconActor.favicon_filename(hash, ext)
-    filepath = File.join(@favicon_dir, filename)
-    needs_fallback = FaviconActor.needs_fallback?(image_data, ext)
-
-    # Write original favicon
-    unless write_atomically(filepath, image_data)
-      return
-    end
-
-    # Only attempt Google fallback when the original is genuinely broken.
-    # When the fallback succeeds, only swap to its result if it's strictly
-    # larger than the original — never delete a real favicon in favor of
-    # a smaller one (which is what produces the "gray block" symptom when
-    # Google's stub-PNG replaces a valid 16x16 ICO).
-    if needs_fallback
-      Log.for("quickheadlines.storage").debug { "Tiny favicon (#{image_data.size} bytes) for #{url}, trying Google fallback" }
-      if google_saved = do_fetch_google_favicon(url, image_data.size)
-        Log.for("quickheadlines.storage").debug { "Google fallback saved: #{google_saved}" }
-        # do_fetch_google_favicon has already validated that the
-        # replacement is strictly better than the original.
-        File.delete(filepath) if File.exists?(filepath)
-        return google_saved
-      end
-    end
-
-    "/favicons/#{filename}"
+    filename = FaviconActor.favicon_filename(FaviconActor.favicon_hash_for_url(url), FaviconActor.extension_from_content_type(content_type))
+    write_atomically(File.join(@favicon_dir, filename), image_data) ? "/favicons/#{filename}" : nil
   end
 
-  private def handle_fetch_and_save(url : String) : String?
-    return unless url.starts_with?("http")
+  # Swap the saved favicon at `original_path` for better bytes. The
+  # original is removed first so a replacement with the same extension
+  # (same filename) is actually written.
+  private def handle_replace_favicon(url : String, original_path : String, image_data : Bytes, content_type : String) : String?
+    return if image_data.size > QuickHeadlines::Constants::FAVICON_MAX_SIZE
+    return unless FaviconActor.valid_image_data?(image_data)
 
-    uri = URI.parse(url)
-    response = fetch_http(uri)
-    return unless response
-
-    content_type = response.content_type || "image/png"
-    handle_save_favicon(url, response.body.to_slice, content_type)
+    if (original = FaviconActor.disk_path_in(@favicon_dir, original_path)) && File.exists?(original)
+      File.delete(original)
+    end
+    handle_store_favicon(url, image_data, content_type)
   end
 
   private def handle_get_or_fetch(url : String) : String?
@@ -287,85 +325,14 @@ class FaviconActor < Actor
   # Private helpers — called from within actor fiber
   # =========================================================================
 
-  FETCH_HEADERS = HTTP::Headers{"User-Agent" => "Mozilla/5.0 (compatible; QuickHeadlines/1.0)"}
-
-  private def fetch_http(uri : URI, check_ssrf : Bool = true) : HTTP::Client::Response?
-    host = uri.host
-    return unless host
-    return if check_ssrf && reject_private_host?(host, uri.to_s)
-
-    pool_key = "#{host}:#{uri.port}:#{uri.scheme == "https"}"
-    client = pooled_client(host, uri.port, uri.scheme == "https")
-
-    begin
-      response = client.get(uri.request_target, headers: FETCH_HEADERS)
-
-      if response.status.redirection?
-        redirect_url = response.headers["Location"]?
-        if redirect_url
-          redirect_uri = uri.resolve(redirect_url)
-          redirect_host = redirect_uri.host
-          if redirect_host && reject_private_host?(redirect_host, redirect_url)
-            Log.for("quickheadlines.storage").debug { "SSRF blocked: redirect to #{redirect_host}" }
-            return
-          end
-          if redirect_host
-            client = pooled_client(redirect_host, redirect_uri.port, redirect_uri.scheme == "https")
-            response = client.get(redirect_uri.request_target, headers: FETCH_HEADERS)
-          else
-            return
-          end
-        end
-      end
-
-      response.status.success? ? response : nil
-    rescue ex
-      @client_pool.delete(pool_key)
-      client.close rescue nil
-      Log.for("quickheadlines.storage").error(exception: ex) { "HTTP fetch failed for #{uri.host}" }
-      nil
-    end
-  end
-
-  private def do_fetch_google_favicon(url : String, original_size : Int32 = 0) : String?
-    return unless domain = extract_domain_from_url(url)
-    google_url = "https://www.google.com/s2/favicons?domain=#{domain}&sz=128"
-
-    uri = URI.parse(google_url)
-    response = fetch_http(uri, check_ssrf: false)
-    return unless response
-
-    image_data = response.body.to_slice
-    return if image_data.size > QuickHeadlines::Constants::FAVICON_MAX_SIZE
-    return unless FaviconActor.valid_image_data?(image_data)
-
-    # Don't replace a real favicon with a smaller or equal-sized response.
-    # Google's s2/favicons often returns a small stub PNG (~100-300 bytes)
-    # when no real icon is available. Swapping to a smaller file is what
-    # produces the "gray block" symptom for sites with valid small ICOs.
-    if original_size > 0 && image_data.size <= original_size
-      Log.for("quickheadlines.storage").debug { "Google fallback (#{image_data.size}B) not better than original (#{original_size}B), keeping original" }
-      return
-    end
-
-    content_type = response.content_type || "image/png"
-    ext = extension_from_content_type(content_type)
-    hash = FaviconActor.favicon_hash_for_url(url)
-    filename = FaviconActor.favicon_filename(hash, ext)
-    filepath = File.join(@favicon_dir, filename)
-
-    write_atomically(filepath, image_data) ? "/favicons/#{filename}" : nil
-  end
-
-  private def extract_domain_from_url(url : String) : String?
-    uri = URI.parse(url)
-    uri.host
+  def self.extract_domain_from_url(url : String) : String?
+    URI.parse(url).host
   rescue ex : URI::Error
     Log.for("quickheadlines.storage").debug { "extract_domain_from_url: failed to parse '#{url}': #{ex.message}" }
     nil
   end
 
-  private def extension_from_content_type(content_type : String) : String
+  def self.extension_from_content_type(content_type : String) : String
     case content_type.downcase
     when "image/png"                then "png"
     when "image/jpeg"               then "jpg"
@@ -376,60 +343,5 @@ class FaviconActor < Actor
     when "image/webp"               then "webp"
     else                                 "png"
     end
-  end
-
-  private def apply_default_timeouts(client : HTTP::Client) : Nil
-    client.read_timeout = QuickHeadlines::Constants::HTTP_READ_TIMEOUT.seconds
-    client.write_timeout = QuickHeadlines::Constants::HTTP_WRITE_TIMEOUT.seconds
-    client.connect_timeout = QuickHeadlines::Constants::HTTP_CONNECT_TIMEOUT.seconds
-  end
-
-  # Get or create a pooled HTTP client for the given host.
-  # Reuses existing connections to avoid TCP/TLS handshake overhead.
-  # LRU eviction when pool exceeds MAX_CLIENT_POOL_SIZE.
-  private def pooled_client(host : String, port : Int32?, tls : Bool) : HTTP::Client
-    pool_key = "#{host}:#{port}:#{tls}"
-    if client = @client_pool[pool_key]?
-      # Move to end of access order (most recently used)
-      @client_pool_order.delete(pool_key)
-      @client_pool_order.push(pool_key)
-      return client
-    end
-
-    # Evict oldest if at capacity
-    evict_oldest_client if @client_pool.size >= MAX_CLIENT_POOL_SIZE
-
-    client = HTTP::Client.new(host, port: port, tls: tls)
-    apply_default_timeouts(client)
-    @client_pool[pool_key] = client
-    @client_pool_order.push(pool_key)
-    client
-  end
-
-  # Evict the least-recently-used client from the pool.
-  private def evict_oldest_client : Nil
-    return if @client_pool_order.empty?
-    oldest_key = @client_pool_order.shift
-    if client = @client_pool.delete(oldest_key)
-      client.close rescue nil
-      Log.for("quickheadlines.storage").debug { "Evicted HTTP client: #{oldest_key}" }
-    end
-  end
-
-  # Close idle pooled clients (called during cleanup).
-  def close_pooled_clients : Nil
-    @client_pool.each_value do |client|
-      client.close rescue nil
-    end
-    @client_pool.clear
-    @client_pool_order.clear
-  end
-
-  private def reject_private_host?(host : String, url : String) : Bool
-    if Utils.resolves_to_private?(host)
-      Log.for("quickheadlines.storage").debug { "SSRF blocked: private or unresolvable host #{host} in #{url}" }
-      return true
-    end
-    false
   end
 end

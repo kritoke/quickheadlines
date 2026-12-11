@@ -1,5 +1,6 @@
 require "./api_base_controller"
 require "../favicon_cache"
+require "../net/safe_http"
 
 class QuickHeadlines::Controllers::ProxyController < QuickHeadlines::Controllers::ApiBaseController
   @[ARTA::Get(path: "/api/proxy-image")]
@@ -23,83 +24,52 @@ class QuickHeadlines::Controllers::ProxyController < QuickHeadlines::Controllers
 
   MAX_PROXY_REDIRECTS = 5
 
+  # Fetches through SafeHttp: DNS pinned per hop, every hop re-checked
+  # against `allowed_proxy_url?`, body capped at `max_bytes`.
   private def proxy_image_fetch(url : String, max_bytes : Int64) : AHTTP::Response
-    current_uri = URI.parse(url)
-
-    # Validate and resolve DNS once per hop — pin to prevent rebinding
-    valid, resolved_ip = validate_proxy_url_with_ip(url)
-    raise AHK::Exception::HTTPException.new(403, "Disallowed proxy domain") unless valid
-
-    redirects = 0
-    loop do
-      client = create_pinned_client(current_uri, resolved_ip)
-      next_location : String? = nil
-      result : AHTTP::Response? = nil
-
-      begin
-        # One request per hop: the body is streamed from the same response
-        # whose status/headers were validated.
-        client.get(current_uri.request_target) do |response|
-          if response.status_code >= 300 && response.status_code < 400
-            next_location = response.headers["Location"]?
-            raise AHK::Exception::HTTPException.new(502, "Bad Gateway") unless next_location
-          else
-            result = read_image_response(response, max_bytes)
-          end
-        end
-      rescue ex : AHK::Exception::HTTPException
-        raise ex
-      rescue ex
-        Log.for("quickheadlines.http").error(exception: ex) { "Proxy image fetch error for #{url}" }
-        raise AHK::Exception::HTTPException.new(502, "Bad Gateway")
-      ensure
-        client.close
-      end
-
-      if r = result
-        return r
-      end
-
-      location = next_location
-      raise AHK::Exception::HTTPException.new(502, "Bad Gateway") unless location
-
-      redirects += 1
-      raise AHK::Exception::HTTPException.new(502, "Too many redirects") if redirects > MAX_PROXY_REDIRECTS
-
-      # Resolve relative Location headers against the current URL
-      redirect_uri = current_uri.resolve(location)
-      redirect_valid, redirect_ip = validate_proxy_url_with_ip(redirect_uri.to_s)
-      unless redirect_valid
-        Log.for("quickheadlines.proxy").warn { "Redirect to unvalidated URL blocked: #{redirect_uri}" }
-        raise AHK::Exception::HTTPException.new(403, "Disallowed redirect domain")
-      end
-      current_uri = redirect_uri
-      resolved_ip = redirect_ip
-    end
+    response = SafeHttp.get(
+      url, max_bytes,
+      max_redirects: MAX_PROXY_REDIRECTS,
+      allow_private: allow_private_ips?,
+      allow_hop: ->(hop : URI) { allowed_proxy_url?(hop) },
+    )
+    image_response(response)
+  rescue URI::Error
+    raise AHK::Exception::BadRequest.new("Invalid url")
+  rescue ex : SafeHttp::Blocked
+    Log.for("quickheadlines.proxy").warn { "Proxy blocked: #{ex.message}" }
+    raise AHK::Exception::HTTPException.new(403, "Disallowed proxy domain")
+  rescue SafeHttp::TooLarge
+    raise AHK::Exception::HTTPException.new(413, "Image too large")
+  rescue ex : AHK::Exception::HTTPException
+    raise ex
+  rescue ex
+    Log.for("quickheadlines.http").error(exception: ex) { "Proxy image fetch error for #{url}" }
+    raise AHK::Exception::HTTPException.new(502, "Bad Gateway")
   end
 
-  private def read_image_response(response : HTTP::Client::Response, max_bytes : Int64) : AHTTP::Response
-    raise AHK::Exception::HTTPException.new(502, "Bad Gateway") if response.status_code >= 400
+  # Policy for every hop: https, allowlisted domain, default port.
+  private def allowed_proxy_url?(uri : URI) : Bool
+    return false unless uri.scheme == "https"
+    host = uri.host.try(&.downcase)
+    return false if host.nil? || host.empty?
+    return false unless QuickHeadlines::Constants::ALLOWED_PROXY_DOMAINS.includes?(host)
+    port = uri.port
+    port.nil? || port == QuickHeadlines::Constants::HTTPS_PORT
+  end
 
-    content_type = (response.headers["content-type"]? || "application/octet-stream").split(";").first.strip
-    unless content_type.starts_with?("image/")
-      raise AHK::Exception::HTTPException.new(415, "Not an image")
-    end
+  # Test seam: specs proxy from a local server.
+  private def allow_private_ips? : Bool
+    false
+  end
 
-    if (cl = response.headers["Content-Length"]?) && (content_length = cl.to_i64?) && content_length > max_bytes
-      raise AHK::Exception::HTTPException.new(413, "Image too large")
-    end
+  private def image_response(response : SafeHttp::Response) : AHTTP::Response
+    raise AHK::Exception::HTTPException.new(502, "Bad Gateway") unless response.success?
 
-    body = IO::Memory.new
-    buf = Bytes.new(8192)
-    loop do
-      bytes_read = response.body_io.read(buf)
-      break if bytes_read == 0
-      body.write(buf[0, bytes_read])
-      raise AHK::Exception::HTTPException.new(413, "Image too large") if body.bytesize > max_bytes
-    end
+    content_type = response.content_type || "application/octet-stream"
+    raise AHK::Exception::HTTPException.new(415, "Not an image") unless content_type.starts_with?("image/")
 
-    AHTTP::Response.new(String.new(body.to_slice), 200, HTTP::Headers{
+    AHTTP::Response.new(String.new(response.body), 200, HTTP::Headers{
       "content-type"           => content_type,
       "cache-control"          => "public, max-age=86400",
       "x-content-type-options" => "nosniff",

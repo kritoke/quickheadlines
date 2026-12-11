@@ -22,13 +22,13 @@ private class TestProxyController < QuickHeadlines::Controllers::ProxyController
     proxy_image_fetch(url, 1_000_000_i64)
   end
 
-  private def validate_proxy_url_with_ip(url : String) : {Bool, String?}
-    @validated << url
-    {!URI.parse(url).path.starts_with?("/blocked"), nil}
+  private def allowed_proxy_url?(uri : URI) : Bool
+    @validated << uri.to_s
+    !uri.path.starts_with?("/blocked")
   end
 
-  private def create_pinned_client(uri : URI, resolved_ip : String?) : HTTP::Client
-    HTTP::Client.new(uri)
+  private def allow_private_ips? : Bool
+    true
   end
 end
 

@@ -168,12 +168,12 @@ module RefreshLoop::Monitoring
 
       # Additional diagnostics
       rate_limiter_cache = QuickHeadlines::RateLimiter.cache_size rescue 0
-      favicon_pool = FaviconActor.instance?.try(&.client_pool_size) || 0 rescue 0
+      abandoned_fetches = RefreshLoop::FeedFetcherConcurrent.abandoned_count
 
       Log.for("quickheadlines.memory").info do
         "Memory: RSS=#{current_rss.round(1)}MB [src=#{rss_src}] native≈#{(current_rss - gc.heap_size / 1024.0 / 1024.0).round(1)}MB (#{delta_since_startup >= 0 ? "+" : ""}#{delta_since_startup.round(1)} since startup, #{delta_since_last >= 0 ? "+" : ""}#{delta_since_last.round(1)} in #{time_since_last.round(0)}s)\n" \
         "Diag: sockets=#{socket_count}, event_clients=#{event_clients}, fibers=#{fiber_stats}, " \
-        "rate_cache=#{rate_limiter_cache}, favicon_pool=#{favicon_pool}\n" \
+        "rate_cache=#{rate_limiter_cache}, abandoned_fetches=#{abandoned_fetches}\n" \
         "GC: heap=#{(gc.heap_size / 1024 / 1024).round(1)}MB, free=#{(gc.free_bytes / 1024 / 1024).round(1)}MB, " \
         "unmapped=#{(gc.unmapped_bytes / 1024 / 1024).round(1)}MB, total=#{(gc.total_bytes / 1024 / 1024).round(1)}MB\n" \
         "Store: feeds=#{feed_count}, items=#{item_count}, tabs=#{tab_count}, tab_items=#{tab_item_count}, pool=#{string_pool_size}"

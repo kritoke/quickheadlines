@@ -23,7 +23,6 @@ module MemoryManager
       "circuit_breaker" => -> { Fetcher::CircuitBreaker::Registry.store.clear_expired },
       "color"           => -> { ColorExtractor.sweep_cache },
       "string_intern"   => -> { QuickHeadlines::StringIntern.clear },
-      "favicon_clients" => -> { FaviconActor.instance.close_pooled_clients },
       "favicon_cache"   => -> { FaviconCache.clear },
     }.each do |name, clear|
       clear.call
